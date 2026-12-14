@@ -1087,41 +1087,6 @@ def plot_tradeoff(curve, operating_points, path, divergence_metric="js"):
     plt.close(figure)
 
 
-def plot_bootstrap_uncertainty(operating_points, path, divergence_metric="js"):
-    """Plot within-job ray-bootstrap CIs at the selected test operating points."""
-    figure, axes = plt.subplots(1, 2, figsize=(11.4, 4.6), constrained_layout=True)
-    colors = plt.cm.viridis(np.linspace(0.15, 0.85, max(len(operating_points), 1)))
-    for color, point in zip(colors, operating_points):
-        uncertainty = point["ray_level_uncertainty"]
-        power_rows = uncertainty["per_job_power_loss"]
-        divergence_rows = uncertainty["per_job_receiver_divergence"]
-        if not power_rows or not divergence_rows:
-            continue
-        power = max(power_rows, key=lambda row: row["point_estimate"])
-        divergence = max(divergence_rows, key=lambda row: row["point_estimate"])
-        savings = 100.0 * float(point["segment_savings"])
-        label = f"{100*float(point['validation_limit']):g}% budget"
-        for axis, row, scale in ((axes[0], power, 100.0), (axes[1], divergence, 1.0)):
-            estimate = scale * float(row["point_estimate"])
-            low, high = row["bootstrap"]["ci95"]
-            if low is None or high is None:
-                error = None
-            else:
-                error = np.asarray([[max(0.0, estimate-scale*float(low))],
-                                    [max(0.0, scale*float(high)-estimate)]])
-            axis.errorbar(estimate, savings, xerr=error, fmt="o", color=color,
-                          capsize=3.0, markersize=6, label=label)
-    axes[0].set(xlabel="Worst-job relative power loss (%)", ylabel="Test segment savings (%)",
-                title="Ray-bootstrap power-loss uncertainty")
-    axes[1].set(xlabel=f"Worst-channel {divergence_metric.upper()} divergence", ylabel="Test segment savings (%)",
-                title="Ray-bootstrap CIR-divergence uncertainty")
-    for axis in axes:
-        axis.grid(alpha=0.25)
-        axis.legend(frameon=False, fontsize=8)
-    figure.savefig(path, dpi=180, bbox_inches="tight", facecolor="white")
-    plt.close(figure)
-
-
 def _draw_probability_geometry(axis, record):
     obstacle = np.asarray(record.get("obstacle", []), dtype=float)
     receiver = np.asarray(record.get("receiver", []), dtype=float)

@@ -98,9 +98,6 @@ def arguments(argv=None):
                         help="normalized-CIR divergence used as a hard validation constraint")
     parser.add_argument("--divergence-limit", type=float, default=.001,
                         help="maximum worst-case validation CIR divergence")
-    parser.add_argument("--bootstrap-replicates", type=int, default=1000,
-                        help="within-job ray bootstrap replicates for test uncertainty")
-    parser.add_argument("--rms-error-limit", type=float, default=.10)
     parser.add_argument("--cir-bin-ns", type=float, default=.05)
     parser.add_argument("--water-refractive-index", type=float, default=1.33)
     parser.add_argument("--threshold-grid-size", type=int, default=512)
@@ -144,8 +141,6 @@ def arguments(argv=None):
         parser.error("--max-obstacle-objects and --max-receiver-objects must be positive")
     if args.divergence_limit < 0:
         parser.error("--divergence-limit must be non-negative")
-    if args.bootstrap_replicates < 0:
-        parser.error("--bootstrap-replicates must be non-negative")
     if args.probability_grid_resolution < 2:
         parser.error("--probability-grid-resolution must be at least 2")
     if args.probability_grid_max <= args.probability_grid_min:
@@ -843,9 +838,8 @@ def channel_groups(bundle, args):
         domain_indices=np.flatnonzero(positive&(bundle["domains"]==domain))
         for receiver_id in sorted(np.unique(bundle["receiver_ids"][domain_indices]).astype(int)):
             indices=domain_indices[bundle["receiver_ids"][domain_indices]==receiver_id]
-            centers,baseline,edges=data.histogram_cir(bundle["times_ns"][indices],bundle["weights"][indices],args.cir_bin_ns,2)
-            groups.append({"domain":str(domain),"receiver_id":int(receiver_id),"indices":indices,"centers":centers,"edges":edges,"baseline":baseline,
-                           "statistics":data.cir_delay_statistics(centers,baseline)})
+            _, baseline, edges = data.histogram_cir(bundle["times_ns"][indices],bundle["weights"][indices],args.cir_bin_ns,2)
+            groups.append({"domain":str(domain),"receiver_id":int(receiver_id),"indices":indices,"edges":edges,"baseline":baseline})
     return groups
 
 
@@ -874,98 +868,32 @@ def normalized_cir_divergence(baseline, accelerated, metric, epsilon=1e-12):
 
 
 def distortion_metrics(bundle, groups, killed, args, include_rows=False):
-    cir_errors=[]; divergences=[]; rms_errors=[]; rows=[]
+    cir_errors=[]; divergences=[]; rows=[]
     for group in groups:
         indices=group["indices"]; kept=indices[~killed[indices]]
         accelerated,_=np.histogram(bundle["times_ns"][kept],bins=group["edges"],weights=bundle["weights"][kept])
         baseline=group["baseline"]; denominator=float(baseline.sum())
         cir_error=float(np.abs(accelerated-baseline).sum()/denominator) if denominator else 0.0
         divergence=normalized_cir_divergence(baseline,accelerated,args.divergence)
-        acc_stats=data.cir_delay_statistics(group["centers"],accelerated); base_stats=group["statistics"]
-        base_rms,acc_rms=base_stats["rms_delay_spread_ns"],acc_stats["rms_delay_spread_ns"]
-        rms_error=abs(acc_rms-base_rms)/base_rms if base_rms and acc_rms is not None else (0.0 if base_rms is None else math.inf)
-        cir_errors.append(cir_error); divergences.append(divergence); rms_errors.append(rms_error)
+        cir_errors.append(cir_error); divergences.append(divergence)
         if include_rows: rows.append({"domain":group["domain"],"receiver_id":group["receiver_id"],"cir_l1_relative_error":cir_error,
-            "divergence_metric":args.divergence,"cir_divergence":divergence,
-            "baseline_rms_delay_spread_ns":base_rms,"accelerated_rms_delay_spread_ns":acc_rms,"rms_delay_spread_relative_error":rms_error})
+            "divergence_metric":args.divergence,"cir_divergence":divergence})
     return {"cir_l1_relative_error_max":float(max(cir_errors,default=0)),
             "cir_divergence_max":float(max(divergences,default=0)),"cir_divergence_mean":float(np.mean(divergences)) if divergences else 0.0,
-            "rms_delay_spread_relative_error_max":float(max(rms_errors,default=0)),"per_cir":rows if include_rows else None}
+            "per_cir":rows if include_rows else None}
 
 
-def empirical_distribution_summary(values):
-    values=np.asarray(values,dtype=np.float64)
-    finite=values[np.isfinite(values)]
-    if not len(finite):
-        return {"replicates":int(len(values)),"finite_replicates":0,"mean":None,"variance":None,"se":None,"ci95":[None,None]}
-    variance=float(np.var(finite,ddof=1)) if len(finite)>1 else 0.0
-    return {"replicates":int(len(values)),"finite_replicates":int(len(finite)),"mean":float(np.mean(finite)),
-            "variance":variance,"se":float(np.sqrt(variance)),
-            "ci95":[float(value) for value in np.percentile(finite,[2.5,97.5])]}
-
-
-def bootstrap_contributor_indices(total_rays, contributor_rays, rng):
-    """Exact ordinary-ray bootstrap represented using only nonzero contributors.
-
-    In a resample of ``total_rays`` rays, the number drawn from the
-    ``contributor_rays`` nonzero receiver rays is binomial. Conditional on that
-    count, their indices are uniform. Rays with zero receiver contribution need
-    not be materialized because they affect neither numerator nor denominator.
-    """
-    count=int(rng.binomial(int(total_rays),float(contributor_rays)/max(int(total_rays),1)))
-    return rng.integers(0,int(contributor_rays),size=count) if count else np.empty(0,dtype=np.int64)
-
-
-def ray_level_uncertainty(bundle, groups, killed, args, random_seed):
-    replicates=int(args.bootstrap_replicates); rng=np.random.default_rng(int(random_seed))
-    per_job_power=[]; per_cir_divergence=[]
+def test_job_power_losses(bundle, killed):
+    """Calculate point estimates for the test power-loss budget counts."""
+    losses = []
+    contributors = bundle["labels"] & (bundle["receiver_ids"] >= 0) & np.isfinite(bundle["weights"])
     for domain in sorted(set(bundle["domains"])):
-        domain_mask=bundle["domains"]==domain; total_rays=int(domain_mask.sum())
-        contributors=np.flatnonzero(domain_mask&bundle["labels"]&(bundle["receiver_ids"]>=0)&np.isfinite(bundle["weights"]))
-        contributions=bundle["weights"][contributors].astype(np.float64); terminated=killed[contributors].astype(bool)
-        lost=contributions*terminated; denominator=float(contributions.sum())
-        point=float(lost.sum()/denominator) if denominator>0 else 0.0
-        mean_absolute=float(lost.sum()/max(total_rays,1))
-        if total_rays>1:
-            sum_squares=float(np.dot(lost,lost)); sample_variance=max(0.0,(sum_squares-total_rays*mean_absolute**2)/(total_rays-1))
-        else: sample_variance=0.0
-        bootstrap=[]; bootstrap_absolute=[]
-        if replicates and len(contributions):
-            for _ in range(replicates):
-                sampled=bootstrap_contributor_indices(total_rays,len(contributions),rng)
-                sampled_denominator=float(contributions[sampled].sum())
-                bootstrap.append(float(lost[sampled].sum()/sampled_denominator) if sampled_denominator>0 else math.nan)
-                bootstrap_absolute.append(float(lost[sampled].sum()/max(total_rays,1)))
-        per_job_power.append({"domain":str(domain),"test_rays":total_rays,"contributing_receiver_rays":int(len(contributions)),
-                              "point_estimate":point,"absolute_lost_power_estimate":mean_absolute,
-                              "analytic_absolute_lost_power_variance":float(sample_variance/max(total_rays,1)),
-                              "bootstrap":empirical_distribution_summary(bootstrap),
-                              "absolute_lost_power_bootstrap":empirical_distribution_summary(bootstrap_absolute)})
-    for group in groups:
-        indices=group["indices"]; total_rays=int(np.sum(bundle["domains"]==group["domain"])); count=len(indices)
-        weights=bundle["weights"][indices].astype(np.float64); terminated=killed[indices].astype(bool)
-        bin_indices=np.searchsorted(group["edges"],bundle["times_ns"][indices],side="right")-1
-        bin_indices=np.clip(bin_indices,0,len(group["baseline"])-1); divergences=[]
-        if replicates and count:
-            for _ in range(replicates):
-                sampled=bootstrap_contributor_indices(total_rays,count,rng)
-                baseline=np.bincount(bin_indices[sampled],weights=weights[sampled],minlength=len(group["baseline"]))
-                kept=sampled[~terminated[sampled]]
-                accelerated=np.bincount(bin_indices[kept],weights=weights[kept],minlength=len(group["baseline"]))
-                divergences.append(normalized_cir_divergence(baseline,accelerated,args.divergence))
-        kept_indices=indices[~killed[indices]]
-        accelerated,_=np.histogram(bundle["times_ns"][kept_indices],bins=group["edges"],weights=bundle["weights"][kept_indices])
-        per_cir_divergence.append({"domain":group["domain"],"receiver_id":group["receiver_id"],"receiver_rays":int(count),
-                                   "point_estimate":normalized_cir_divergence(group["baseline"],accelerated,args.divergence),
-                                   "metric":args.divergence,"bootstrap":empirical_distribution_summary(divergences)})
-    power_points=np.asarray([row["point_estimate"] for row in per_job_power],dtype=float)
-    divergence_points=np.asarray([row["point_estimate"] for row in per_cir_divergence],dtype=float)
-    spread=lambda values:{"median":float(np.median(values)),"iqr":[float(v) for v in np.percentile(values,[25,75])],
-                          "range":[float(np.min(values)),float(np.max(values))]} if len(values) else {"median":None,"iqr":[None,None],"range":[None,None]}
-    return {"method":"ordinary nonparametric ray bootstrap within each fixed physical job; zero-contribution rays represented exactly by a binomial contributor count",
-            "replicates":replicates,"random_seed":int(random_seed),"per_job_power_loss":per_job_power,
-            "per_job_receiver_divergence":per_cir_divergence,
-            "across_job_robustness_not_monte_carlo_variance":{"power_loss":spread(power_points),"cir_divergence":spread(divergence_points)}}
+        chosen = contributors & (bundle["domains"] == domain)
+        total = float(bundle["weights"][chosen].sum())
+        lost = float(bundle["weights"][chosen & killed].sum())
+        losses.append(lost / total if total > 0 else 0.0)
+    return losses
+
 
 
 def worst_job_power_loss(bundle, killed):
@@ -1059,50 +987,28 @@ def select_operating_points(validation, test, args, output_directory, seed):
         killed=kill_mask(validation["matrix"],threshold,args); basic=policy_metrics(validation["matrix"],validation["labels"],validation["segments"],threshold,validation["weights"],args)
         basic["power_loss_max_job"]=worst_job_power_loss(validation,killed); basic.update(distortion_metrics(validation,val_groups,killed,args)); curve.append(basic)
     operating=[]
-    for operating_index,limit in enumerate([float(value) for value in args.limits.split(",") if value.strip()]):
+    for limit in [float(value) for value in args.limits.split(",") if value.strip()]:
         feasible=[row for row in curve if row["power_loss_max_job"]<=limit+1e-12
                   and row["cir_divergence_max"]<=args.divergence_limit+1e-12]
         if not feasible: raise RuntimeError(f"No validation threshold satisfies all constraints for budget {100*limit:g}%")
         selected=max(feasible,key=lambda row:(row["segment_savings"],-row["power_loss_max_job"],-row["threshold"]))
         threshold=selected["threshold"]; killed=kill_mask(test["matrix"],threshold,args)
         result=policy_metrics(test["matrix"],test["labels"],test["segments"],threshold,test["weights"],args); result.update(distortion_metrics(test,test_groups,killed,args,True))
-        uncertainty=ray_level_uncertainty(test,test_groups,killed,args,seed+10007*(operating_index+1))
-        result["ray_level_uncertainty"]=uncertainty
-        job_losses=[row["point_estimate"] for row in uncertainty["per_job_power_loss"]]
+        job_losses = test_job_power_losses(test, killed)
         result["power_loss_max_job"]=worst_job_power_loss(test,killed)
         result["test_jobs"]=len(job_losses)
         result["test_jobs_over_budget"]=int(sum(value>limit+1e-12 for value in job_losses))
         result.update({"validation_limit":limit,"validation_power_loss":selected["power_loss_max_job"],"validation_segment_savings":selected["segment_savings"],
                        "validation_divergence_metric":args.divergence,"validation_cir_divergence_max":selected["cir_divergence_max"],
                        "validation_cir_divergence_mean":selected["cir_divergence_mean"],
-                       "validation_cir_l1_relative_error_max":selected["cir_l1_relative_error_max"],
-                       "validation_rms_delay_spread_relative_error_max":selected["rms_delay_spread_relative_error_max"]}); operating.append(result)
+                       "validation_cir_l1_relative_error_max":selected["cir_l1_relative_error_max"]})
+        operating.append(result)
     csv_path=output_directory/f"validation_threshold_policy_seed{seed}.csv"
-    fields=["threshold","power_loss_max_job","cir_divergence_max","cir_divergence_mean","cir_l1_relative_error_max","rms_delay_spread_relative_error_max","segment_savings"]
+    fields=["threshold","power_loss_max_job","cir_divergence_max","cir_divergence_mean","cir_l1_relative_error_max","segment_savings"]
     with csv_path.open("w",newline="",encoding="utf-8") as stream:
         writer=csv.DictWriter(stream,fieldnames=fields); writer.writeheader(); writer.writerows({key:row[key] for key in fields} for row in curve)
-    uncertainty_path=output_directory/f"test_ray_bootstrap_uncertainty_seed{seed}.csv"
-    uncertainty_fields=["validation_limit","threshold","quantity","domain","receiver_id","point_estimate","bootstrap_mean","bootstrap_variance","bootstrap_se","ci95_low","ci95_high","analytic_absolute_lost_power_variance","bootstrap_absolute_lost_power_variance"]
-    with uncertainty_path.open("w",newline="",encoding="utf-8") as stream:
-        writer=csv.DictWriter(stream,fieldnames=uncertainty_fields); writer.writeheader()
-        for point in operating:
-            uncertainty=point["ray_level_uncertainty"]
-            for row in uncertainty["per_job_power_loss"]:
-                bootstrap=row["bootstrap"]
-                writer.writerow({"validation_limit":point["validation_limit"],"threshold":point["threshold"],"quantity":"relative_power_loss",
-                                 "domain":row["domain"],"receiver_id":"","point_estimate":row["point_estimate"],"bootstrap_mean":bootstrap["mean"],
-                                 "bootstrap_variance":bootstrap["variance"],"bootstrap_se":bootstrap["se"],"ci95_low":bootstrap["ci95"][0],"ci95_high":bootstrap["ci95"][1],
-                                 "analytic_absolute_lost_power_variance":row["analytic_absolute_lost_power_variance"],
-                                 "bootstrap_absolute_lost_power_variance":row["absolute_lost_power_bootstrap"]["variance"]})
-            for row in uncertainty["per_job_receiver_divergence"]:
-                bootstrap=row["bootstrap"]
-                writer.writerow({"validation_limit":point["validation_limit"],"threshold":point["threshold"],"quantity":f"{args.divergence}_divergence",
-                                 "domain":row["domain"],"receiver_id":row["receiver_id"],"point_estimate":row["point_estimate"],"bootstrap_mean":bootstrap["mean"],
-                                 "bootstrap_variance":bootstrap["variance"],"bootstrap_se":bootstrap["se"],"ci95_low":bootstrap["ci95"][0],"ci95_high":bootstrap["ci95"][1],
-                                 "analytic_absolute_lost_power_variance":""})
     if args.generate_plots:
         plots.plot_tradeoff(curve,operating,output_directory/f"validation_constrained_threshold_selection_seed{seed}.png",args.divergence)
-        plots.plot_bootstrap_uncertainty(operating,output_directory/f"test_ray_bootstrap_uncertainty_seed{seed}.png",args.divergence)
     policy={"selection_split":"validation","objective":"maximize recorded segment savings","aggregation":"worst case across validation jobs/receivers",
             "constraints":{"received_power_loss_limits":[float(v) for v in args.limits.split(",")],
                            "cir_divergence_metric":args.divergence,"cir_divergence_limit":args.divergence_limit,
@@ -1110,9 +1016,8 @@ def select_operating_points(validation, test, args, output_directory, seed):
             "inference_schedule":{"first_decision_state":int(args.first_decision_state),
                                   "decision_stride":int(args.decision_stride),
                                   "unscheduled_states":"model is not evaluated"},
-            "reported_not_constrained":["cir_l1_relative_error_max","rms_delay_spread_relative_error_max"],
-            "test_is_not_used_for_selection":True,"curve_csv":str(csv_path),"ray_bootstrap_csv":str(uncertainty_path),
-            "uncertainty_note":"within-job ray bootstrap is estimator uncertainty; across-job spread is scenario heterogeneity"}
+            "reported_not_constrained":["cir_l1_relative_error_max"],
+            "test_is_not_used_for_selection":True,"curve_csv":str(csv_path)}
     return operating,policy
 
 
@@ -1236,8 +1141,6 @@ def evaluate_fixed_threshold(model, records, statistics, args, device, geometrie
     killed=kill_mask(test["matrix"],threshold,args)
     result=policy_metrics(test["matrix"],test["labels"],test["segments"],threshold,test["weights"],args)
     result.update(distortion_metrics(test,groups,killed,args,True))
-    uncertainty=ray_level_uncertainty(test,groups,killed,args,seed+10007)
-    result["ray_level_uncertainty"]=uncertainty
     result["power_loss_max_job"]=worst_job_power_loss(test,killed)
     result["validation_limit"]=float(args.threshold_budget)
     operating=[result]
@@ -1252,31 +1155,10 @@ def evaluate_fixed_threshold(model, records, statistics, args, device, geometrie
     }
     policy_path=output_directory/f"external_fixed_threshold_policy_seed{seed}.csv"
     with policy_path.open("w",newline="",encoding="utf-8") as stream:
-        fields=["threshold","source_validation_power_loss_budget","power_loss","segment_savings","cir_divergence_max","cir_divergence_mean","cir_l1_relative_error_max","rms_delay_spread_relative_error_max"]
+        fields=["threshold","source_validation_power_loss_budget","power_loss","segment_savings","cir_divergence_max","cir_divergence_mean","cir_l1_relative_error_max"]
         writer=csv.DictWriter(stream,fieldnames=fields); writer.writeheader()
         writer.writerow({"threshold":threshold,"source_validation_power_loss_budget":args.threshold_budget,
                          **{key:result[key] for key in fields[2:]}})
-
-    uncertainty_path=output_directory/f"external_test_ray_bootstrap_uncertainty_seed{seed}.csv"
-    fields=["quantity","domain","receiver_id","point_estimate","bootstrap_mean","bootstrap_variance","bootstrap_se","ci95_low","ci95_high","analytic_absolute_lost_power_variance","bootstrap_absolute_lost_power_variance"]
-    with uncertainty_path.open("w",newline="",encoding="utf-8") as stream:
-        writer=csv.DictWriter(stream,fieldnames=fields); writer.writeheader()
-        for row in uncertainty["per_job_power_loss"]:
-            bootstrap=row["bootstrap"]
-            writer.writerow({"quantity":"relative_power_loss","domain":row["domain"],"receiver_id":"",
-                             "point_estimate":row["point_estimate"],"bootstrap_mean":bootstrap["mean"],
-                             "bootstrap_variance":bootstrap["variance"],"bootstrap_se":bootstrap["se"],
-                             "ci95_low":bootstrap["ci95"][0],"ci95_high":bootstrap["ci95"][1],
-                             "analytic_absolute_lost_power_variance":row["analytic_absolute_lost_power_variance"],
-                             "bootstrap_absolute_lost_power_variance":row["absolute_lost_power_bootstrap"]["variance"]})
-        for row in uncertainty["per_job_receiver_divergence"]:
-            bootstrap=row["bootstrap"]
-            writer.writerow({"quantity":f"{args.divergence}_divergence","domain":row["domain"],"receiver_id":row["receiver_id"],
-                             "point_estimate":row["point_estimate"],"bootstrap_mean":bootstrap["mean"],
-                             "bootstrap_variance":bootstrap["variance"],"bootstrap_se":bootstrap["se"],
-                             "ci95_low":bootstrap["ci95"][0],"ci95_high":bootstrap["ci95"][1]})
-    if args.generate_plots:
-        plots.plot_bootstrap_uncertainty(operating,output_directory/f"external_test_ray_bootstrap_uncertainty_seed{seed}.png",args.divergence)
 
     finite=np.isfinite(test["matrix"]); probabilities=test["matrix"][finite]
     point_labels=np.broadcast_to(test["labels"][:,None],test["matrix"].shape)[finite]
@@ -1439,11 +1321,6 @@ def main(argv=None):
             if history:
                 print(plots.plot_training(history,output/f"training_validation_loss_seed{seed}.png"))
             operating=results.get("test_operating_points",[])
-            if operating:
-                suffix="external_test" if results.get("split",{}).get("mode")=="external_test" else "test"
-                print(plots.plot_bootstrap_uncertainty(
-                    operating,output/f"{suffix}_ray_bootstrap_uncertainty_seed{seed}.png",plot_divergence
-                ))
             curve_path=output/f"validation_threshold_policy_seed{seed}.csv"
             if curve_path.exists() and operating:
                 with curve_path.open(newline="",encoding="utf-8") as stream:

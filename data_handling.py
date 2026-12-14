@@ -869,17 +869,6 @@ def calculate_normalization(records, geometries, args):
     return result
 
 
-def cir_delay_statistics(times_ns, response):
-    """Return energy-weighted mean delay and RMS delay spread."""
-    times=np.asarray(times_ns,np.float64); values=np.asarray(response,np.float64)
-    valid=np.isfinite(times)&np.isfinite(values)&(values>=0); times,values=times[valid],values[valid]
-    total=float(values.sum())
-    if not len(values) or total<=0 or float(values.max())<=0:
-        return {"energy":total,"mean_delay_ns":None,"rms_delay_spread_ns":None}
-    mean=float(np.sum(times*values)/total); rms=float(np.sqrt(np.sum(values*(times-mean)**2)/total))
-    return {"energy":total,"mean_delay_ns":mean,"rms_delay_spread_ns":rms}
-
-
 def weighted_impulses(times_ns, weights, keep=None):
     """Aggregate exact arrival timestamps without regularizing or re-binning."""
     times=np.asarray(times_ns,np.float64); weights=np.asarray(weights,np.float64)
