@@ -4,7 +4,7 @@ Main Architecture is a compact neural photon-termination model for OceanPhoton d
 
 # Dataset 
 
-Dataset is available for use through https://doi.org/10.25781/KAUST-YC37E: 
+Dataset is available for use through https://doi.org/10.25781/KAUST-YC37E
 ## Default policy schedule
 
 The default selective policy is now:
