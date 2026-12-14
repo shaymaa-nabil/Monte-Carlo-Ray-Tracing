@@ -95,4 +95,6 @@ Add `--generate-plots` to the training command to render figures. Segment saving
 
 ## Citation
 
-If you use the dataset, cite the [KAUST DataWaha record](https://doi.org/10.25781/KAUST-YC37E).
+If you use the dataset, cite:
+Mahmoud, Shaymaa, Purwita, Ardimas, & Alouini, Mohamed-Slim. (2026). Monte Carlo Photon Trajectory Dataset for Underwater Optical Channel Simulation [Dataset]. KAUST Research Repository. https://doi.org/10.25781/KAUST-YC37E
+
